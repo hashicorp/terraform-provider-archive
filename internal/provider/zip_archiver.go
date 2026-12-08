@@ -5,6 +5,7 @@ package archive
 
 import (
 	"archive/zip"
+	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -49,11 +50,21 @@ func (a *ZipArchiver) ArchiveFile(infilename string) error {
 	if err != nil {
 		return err
 	}
+
+	if outfi, err := os.Stat(a.filepath); err == nil && os.SameFile(fi, outfi) {
+		return fmt.Errorf("source file and output path refer to the same file: %s", infilename)
+	}
+
 	infile, err := os.Open(infilename)
 	if err != nil {
 		return err
 	}
 	defer infile.Close()
+
+	in := bufio.NewReader(infile)
+	if _, err := in.Peek(1); err != nil && err != io.EOF {
+		return err
+	}
 
 	if err := a.open(); err != nil {
 		return err
@@ -82,7 +93,7 @@ func (a *ZipArchiver) ArchiveFile(infilename string) error {
 		return fmt.Errorf("error creating file inside archive: %s", err)
 	}
 
-	_, err = io.Copy(f, infile)
+	_, err = io.Copy(f, in)
 	return err
 }
 
@@ -221,7 +232,14 @@ func (a *ZipArchiver) createWalkFunc(basePath, indirname string, opts ArchiveDir
 		}
 		defer infile.Close()
 
-		_, err = io.Copy(f, infile)
+		var src io.Reader = infile
+		if instat, err := infile.Stat(); err == nil {
+			if outstat, err := a.filewriter.Stat(); err == nil && os.SameFile(instat, outstat) {
+				src = io.LimitReader(infile, instat.Size())
+			}
+		}
+
+		_, err = io.Copy(f, src)
 		return err
 	}
 }
