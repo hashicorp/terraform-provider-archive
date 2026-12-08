@@ -1,0 +1,5 @@
+kind: ENHANCEMENTS
+body: 'data-source/archive_file: Reduce memory usage when creating `zip` archives by streaming source files instead of reading each file into memory.'
+time: 2026-12-08T22:15:38.891756+01:00
+custom:
+    Issue: "500"
