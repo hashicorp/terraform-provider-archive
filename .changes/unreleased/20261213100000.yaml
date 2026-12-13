@@ -1,0 +1,5 @@
+kind: ENHANCEMENTS
+body: 'data-source/archive_file: stream files into the archive instead of reading them into memory, so memory usage no longer grows with the size of the archived files.'
+time: 2026-12-13T10:00:00.000000+08:00
+custom:
+    Issue: "500"
