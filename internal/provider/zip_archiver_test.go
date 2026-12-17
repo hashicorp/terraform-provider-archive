@@ -6,6 +6,7 @@ package archive
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -330,6 +331,85 @@ func TestZipArchiver_Dir_Exclude_Glob_ExcludeSymlinkDirectories(t *testing.T) {
 		"test-dir/test-dir2/file1.txt": []byte("This is file 1"),
 		"test-dir/test-file.txt":       []byte("This is test content"),
 	})
+}
+
+func TestZipArchiver_FileStreamed(t *testing.T) {
+	// A payload large enough that it cannot fit in a single copy buffer, so a
+	// regression back to reading the whole file into memory would be visible in
+	// the archived contents rather than silently truncated.
+	payload := make([]byte, 4<<20)
+	seed := uint32(2463534242)
+	for i := range payload {
+		seed ^= seed << 13
+		seed ^= seed >> 17
+		seed ^= seed << 5
+		payload[i] = byte(seed)
+	}
+
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "large.bin")
+	if err := os.WriteFile(srcPath, payload, 0o600); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	zipFilePath := filepath.Join(dir, "archive-large.zip")
+	archiver := NewZipArchiver(zipFilePath)
+	if err := archiver.ArchiveFile(srcPath); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	ensureContents(t, zipFilePath, map[string][]byte{
+		"large.bin": payload,
+	})
+}
+
+func TestZipArchiver_FileCopyError(t *testing.T) {
+	zipFilePath := filepath.Join(t.TempDir(), "archive-copy-error.zip")
+
+	archiver, ok := NewZipArchiver(zipFilePath).(*ZipArchiver)
+	if !ok {
+		t.Fatal("expected NewZipArchiver to return a *ZipArchiver")
+	}
+	if err := archiver.open(); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	// The source fails after handing over part of its contents, which used to
+	// happen before anything was written to the archive.
+	copyErr := archiver.writeEntry(&zip.FileHeader{
+		Name:   "file.txt",
+		Method: zip.Deflate,
+	}, &failingReader{remaining: 4096})
+	if copyErr == nil {
+		t.Fatal("expected an error when the source fails mid-copy")
+	}
+
+	archiver.close()
+
+	if _, err := os.Stat(zipFilePath); !os.IsNotExist(err) {
+		t.Fatalf("expected the partially written archive to be removed, got: %v", err)
+	}
+}
+
+// failingReader yields a fixed number of bytes and then fails.
+type failingReader struct {
+	remaining int
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, errors.New("source failed mid-copy")
+	}
+
+	if len(p) > r.remaining {
+		p = p[:r.remaining]
+	}
+	for i := range p {
+		p[i] = 'x'
+	}
+	r.remaining -= len(p)
+
+	return len(p), nil
 }
 
 func ensureContents(t *testing.T, zipfilepath string, wants map[string][]byte) {

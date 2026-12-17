@@ -6,6 +6,7 @@ package archive
 import (
 	"archive/zip"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,6 +21,10 @@ type ZipArchiver struct {
 	outputFileMode string // Default value "" means unset
 	filewriter     *os.File
 	writer         *zip.Writer
+	// err records the first failure while writing an entry so that close can
+	// discard the partially written archive instead of leaving a truncated but
+	// otherwise valid looking zip file behind.
+	err error
 }
 
 func NewZipArchiver(filepath string) Archiver {
@@ -49,10 +54,14 @@ func (a *ZipArchiver) ArchiveFile(infilename string) error {
 		return err
 	}
 
-	content, err := os.ReadFile(infilename)
+	// Open the source before creating the archive so that an unreadable source
+	// leaves no output file behind, and stream the contents instead of reading
+	// the whole file into memory.
+	src, err := os.Open(infilename)
 	if err != nil {
 		return err
 	}
+	defer src.Close()
 
 	if err := a.open(); err != nil {
 		return err
@@ -76,13 +85,25 @@ func (a *ZipArchiver) ArchiveFile(infilename string) error {
 		fh.SetMode(os.FileMode(filemode))
 	}
 
+	return a.writeEntry(fh, src)
+}
+
+// writeEntry adds a single file entry to the archive, streaming src into it.
+// Streaming keeps the memory footprint of the archiver independent of the size
+// of the file being archived.
+func (a *ZipArchiver) writeEntry(fh *zip.FileHeader, src io.Reader) error {
 	f, err := a.writer.CreateHeader(fh)
 	if err != nil {
-		return fmt.Errorf("error creating file inside archive: %s", err)
+		a.err = fmt.Errorf("error creating file inside archive: %s", err)
+		return a.err
 	}
 
-	_, err = f.Write(content)
-	return err
+	if _, err := io.Copy(f, src); err != nil {
+		a.err = err
+		return err
+	}
+
+	return nil
 }
 
 func checkMatch(fileName string, excludes []string) (value bool, err error) {
@@ -210,16 +231,16 @@ func (a *ZipArchiver) createWalkFunc(basePath, indirname string, opts ArchiveDir
 			fh.SetMode(os.FileMode(filemode))
 		}
 
-		f, err := a.writer.CreateHeader(fh)
-		if err != nil {
-			return fmt.Errorf("error creating file inside archive: %s", err)
-		}
-		content, err := os.ReadFile(path)
+		// Open the source before adding the entry so that an unreadable file
+		// does not leave an empty entry behind, and stream its contents so the
+		// whole file is never held in memory.
+		src, err := os.Open(path)
 		if err != nil {
 			return fmt.Errorf("error reading file for archival: %s", err)
 		}
-		_, err = f.Write(content)
-		return err
+		defer src.Close()
+
+		return a.writeEntry(fh, src)
 	}
 }
 
@@ -273,5 +294,12 @@ func (a *ZipArchiver) close() {
 	if a.filewriter != nil {
 		a.filewriter.Close()
 		a.filewriter = nil
+	}
+
+	// A partially written archive must not be left behind: the previous
+	// buffering implementation never created the output file when the source
+	// could not be read, so a failed write discards the archive as well.
+	if a.err != nil && a.filepath != "" {
+		_ = os.Remove(a.filepath)
 	}
 }
