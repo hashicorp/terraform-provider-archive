@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -488,6 +489,78 @@ func ensureFileMode(t *testing.T, zipfilepath string, outputFileMode string) {
 
 		if cf.Mode() != osfilemode {
 			t.Fatalf("Expected filemode \"%s\" but was \"%s\"", osfilemode, cf.Mode())
+		}
+	}
+}
+
+type failingReader struct {
+	data []byte
+	err  error
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func TestZipArchiver_CopyErrorDiscardsArchive(t *testing.T) {
+	zipFilePath := filepath.Join(t.TempDir(), "archive-copy-error.zip")
+	archiver := &ZipArchiver{filepath: zipFilePath}
+
+	if err := archiver.open(); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	f, err := archiver.writer.Create("file.txt")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	readErr := io.ErrUnexpectedEOF
+	src := &failingReader{data: bytes.Repeat([]byte("x"), 64<<10), err: readErr}
+	if err := archiver.copyEntry(f, src); err != readErr {
+		t.Fatalf("expected %v, got %v", readErr, err)
+	}
+	archiver.close()
+
+	if _, err := os.Stat(zipFilePath); !os.IsNotExist(err) {
+		t.Fatalf("expected the partial archive to be removed, stat error: %v", err)
+	}
+}
+
+func TestZipArchiver_Dir_UnreadableFileLeavesNoEntry(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("file permissions do not make the file unreadable")
+	}
+
+	sourceDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(sourceDir, "a.txt"), []byte("a"), 0644); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	unreadable := filepath.Join(sourceDir, "b.txt")
+	if err := os.WriteFile(unreadable, []byte("b"), 0o000); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	zipFilePath := filepath.Join(t.TempDir(), "archive-dir-unreadable.zip")
+	archiver := NewZipArchiver(zipFilePath)
+	if err := archiver.ArchiveDir(sourceDir, ArchiveDirOpts{}); err == nil {
+		t.Fatalf("expected an error for an unreadable file")
+	}
+
+	r, err := zip.OpenReader(zipFilePath)
+	if err != nil {
+		t.Fatalf("could not open zip file: %s", err)
+	}
+	defer r.Close()
+
+	for _, f := range r.File {
+		if f.Name == "b.txt" {
+			t.Fatalf("unexpected entry for the unreadable file")
 		}
 	}
 }

@@ -22,6 +22,7 @@ type ZipArchiver struct {
 	outputFileMode string // Default value "" means unset
 	filewriter     *os.File
 	writer         *zip.Writer
+	discard        bool
 }
 
 func NewZipArchiver(filepath string) Archiver {
@@ -93,8 +94,15 @@ func (a *ZipArchiver) ArchiveFile(infilename string) error {
 		return fmt.Errorf("error creating file inside archive: %s", err)
 	}
 
-	_, err = io.Copy(f, in)
-	return err
+	return a.copyEntry(f, in)
+}
+
+func (a *ZipArchiver) copyEntry(dst io.Writer, src io.Reader) error {
+	if _, err := io.Copy(dst, src); err != nil {
+		a.discard = true
+		return err
+	}
+	return nil
 }
 
 func checkMatch(fileName string, excludes []string) (value bool, err error) {
@@ -222,15 +230,16 @@ func (a *ZipArchiver) createWalkFunc(basePath, indirname string, opts ArchiveDir
 			fh.SetMode(os.FileMode(filemode))
 		}
 
-		f, err := a.writer.CreateHeader(fh)
-		if err != nil {
-			return fmt.Errorf("error creating file inside archive: %s", err)
-		}
 		infile, err := os.Open(path)
 		if err != nil {
 			return fmt.Errorf("error reading file for archival: %s", err)
 		}
 		defer infile.Close()
+
+		f, err := a.writer.CreateHeader(fh)
+		if err != nil {
+			return fmt.Errorf("error creating file inside archive: %s", err)
+		}
 
 		var src io.Reader = infile
 		if instat, err := infile.Stat(); err == nil {
@@ -239,8 +248,7 @@ func (a *ZipArchiver) createWalkFunc(basePath, indirname string, opts ArchiveDir
 			}
 		}
 
-		_, err = io.Copy(f, src)
-		return err
+		return a.copyEntry(f, src)
 	}
 }
 
@@ -294,5 +302,9 @@ func (a *ZipArchiver) close() {
 	if a.filewriter != nil {
 		a.filewriter.Close()
 		a.filewriter = nil
+	}
+	if a.discard {
+		_ = os.Remove(a.filepath)
+		a.discard = false
 	}
 }
