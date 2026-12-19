@@ -5,7 +5,9 @@ package archive
 
 import (
 	"archive/zip"
+	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,6 +22,7 @@ type ZipArchiver struct {
 	outputFileMode string // Default value "" means unset
 	filewriter     *os.File
 	writer         *zip.Writer
+	discard        bool
 }
 
 func NewZipArchiver(filepath string) Archiver {
@@ -49,8 +52,18 @@ func (a *ZipArchiver) ArchiveFile(infilename string) error {
 		return err
 	}
 
-	content, err := os.ReadFile(infilename)
+	if outfi, err := os.Stat(a.filepath); err == nil && os.SameFile(fi, outfi) {
+		return fmt.Errorf("source file and output path refer to the same file: %s", infilename)
+	}
+
+	infile, err := os.Open(infilename)
 	if err != nil {
+		return err
+	}
+	defer infile.Close()
+
+	in := bufio.NewReader(infile)
+	if _, err := in.Peek(1); err != nil && err != io.EOF {
 		return err
 	}
 
@@ -81,8 +94,15 @@ func (a *ZipArchiver) ArchiveFile(infilename string) error {
 		return fmt.Errorf("error creating file inside archive: %s", err)
 	}
 
-	_, err = f.Write(content)
-	return err
+	return a.copyEntry(f, in)
+}
+
+func (a *ZipArchiver) copyEntry(dst io.Writer, src io.Reader) error {
+	if _, err := io.Copy(dst, src); err != nil {
+		a.discard = true
+		return err
+	}
+	return nil
 }
 
 func checkMatch(fileName string, excludes []string) (value bool, err error) {
@@ -210,16 +230,25 @@ func (a *ZipArchiver) createWalkFunc(basePath, indirname string, opts ArchiveDir
 			fh.SetMode(os.FileMode(filemode))
 		}
 
+		infile, err := os.Open(path)
+		if err != nil {
+			return fmt.Errorf("error reading file for archival: %s", err)
+		}
+		defer infile.Close()
+
 		f, err := a.writer.CreateHeader(fh)
 		if err != nil {
 			return fmt.Errorf("error creating file inside archive: %s", err)
 		}
-		content, err := os.ReadFile(path)
-		if err != nil {
-			return fmt.Errorf("error reading file for archival: %s", err)
+
+		var src io.Reader = infile
+		if instat, err := infile.Stat(); err == nil {
+			if outstat, err := a.filewriter.Stat(); err == nil && os.SameFile(instat, outstat) {
+				src = io.LimitReader(infile, instat.Size())
+			}
 		}
-		_, err = f.Write(content)
-		return err
+
+		return a.copyEntry(f, src)
 	}
 }
 
@@ -273,5 +302,9 @@ func (a *ZipArchiver) close() {
 	if a.filewriter != nil {
 		a.filewriter.Close()
 		a.filewriter = nil
+	}
+	if a.discard {
+		_ = os.Remove(a.filepath)
+		a.discard = false
 	}
 }

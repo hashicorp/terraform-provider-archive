@@ -6,10 +6,13 @@ package archive
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/rand"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -38,6 +41,57 @@ func TestZipArchiver_File(t *testing.T) {
 	ensureContents(t, zipFilePath, map[string][]byte{
 		"test-file.txt": []byte("This is test content"),
 	})
+}
+
+func TestZipArchiver_File_SameAsOutput(t *testing.T) {
+	content := []byte("This is test content")
+
+	source := filepath.Join(t.TempDir(), "source.txt")
+	if err := os.WriteFile(source, content, 0644); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	outputPaths := []string{source}
+	link := filepath.Join(t.TempDir(), "link.zip")
+	if err := os.Symlink(source, link); err == nil {
+		outputPaths = append(outputPaths, link)
+	}
+
+	for _, outputPath := range outputPaths {
+		err := NewZipArchiver(outputPath).ArchiveFile(source)
+		if err == nil || !strings.Contains(err.Error(), "refer to the same file") {
+			t.Errorf("output %s: expected a same file error, got: %v", outputPath, err)
+		}
+	}
+
+	got, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Errorf("source file was modified, got: %s", got)
+	}
+}
+
+func TestZipArchiver_File_SourceIsDir(t *testing.T) {
+	previous := []byte("previous archive")
+
+	zipFilePath := filepath.Join(t.TempDir(), "archive-file.zip")
+	if err := os.WriteFile(zipFilePath, previous, 0644); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	if err := NewZipArchiver(zipFilePath).ArchiveFile(t.TempDir()); err == nil {
+		t.Fatal("expected an error, got none")
+	}
+
+	got, err := os.ReadFile(zipFilePath)
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	if !bytes.Equal(got, previous) {
+		t.Errorf("output file was modified, got: %s", got)
+	}
 }
 
 //nolint:usetesting
@@ -115,6 +169,47 @@ func TestZipArchiver_Dir(t *testing.T) {
 		"file2.txt": []byte("This is file 2"),
 		"file3.txt": []byte("This is file 3"),
 	})
+}
+
+func TestZipArchiver_Dir_OutputInsideSourceDir(t *testing.T) {
+	sourceDir := t.TempDir()
+
+	content := make([]byte, 1<<20)
+	if _, err := rand.Read(content); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	if err := os.WriteFile(filepath.Join(sourceDir, "a.bin"), content, 0644); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	zipFilePath := filepath.Join(sourceDir, "z-archive.zip")
+	archiver := &ZipArchiver{filepath: zipFilePath}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- archiver.ArchiveDir(sourceDir, ArchiveDirOpts{})
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+	case <-time.After(5 * time.Second):
+		archiver.filewriter.Close()
+		t.Fatalf("archive is being copied into itself: %v", <-done)
+	}
+
+	r, err := zip.OpenReader(zipFilePath)
+	if err != nil {
+		t.Fatalf("could not open zip file: %s", err)
+	}
+	defer r.Close()
+
+	if len(r.File) != 2 {
+		t.Fatalf("mismatched file count, got %d, want 2", len(r.File))
+	}
+	ensureContent(t, map[string][]byte{"a.bin": content}, r.File[0])
 }
 
 func TestZipArchiver_Dir_Exclude(t *testing.T) {
@@ -394,6 +489,78 @@ func ensureFileMode(t *testing.T, zipfilepath string, outputFileMode string) {
 
 		if cf.Mode() != osfilemode {
 			t.Fatalf("Expected filemode \"%s\" but was \"%s\"", osfilemode, cf.Mode())
+		}
+	}
+}
+
+type failingReader struct {
+	data []byte
+	err  error
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func TestZipArchiver_CopyErrorDiscardsArchive(t *testing.T) {
+	zipFilePath := filepath.Join(t.TempDir(), "archive-copy-error.zip")
+	archiver := &ZipArchiver{filepath: zipFilePath}
+
+	if err := archiver.open(); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	f, err := archiver.writer.Create("file.txt")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	readErr := io.ErrUnexpectedEOF
+	src := &failingReader{data: bytes.Repeat([]byte("x"), 64<<10), err: readErr}
+	if err := archiver.copyEntry(f, src); err != readErr {
+		t.Fatalf("expected %v, got %v", readErr, err)
+	}
+	archiver.close()
+
+	if _, err := os.Stat(zipFilePath); !os.IsNotExist(err) {
+		t.Fatalf("expected the partial archive to be removed, stat error: %v", err)
+	}
+}
+
+func TestZipArchiver_Dir_UnreadableFileLeavesNoEntry(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("file permissions do not make the file unreadable")
+	}
+
+	sourceDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(sourceDir, "a.txt"), []byte("a"), 0644); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	unreadable := filepath.Join(sourceDir, "b.txt")
+	if err := os.WriteFile(unreadable, []byte("b"), 0o000); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	zipFilePath := filepath.Join(t.TempDir(), "archive-dir-unreadable.zip")
+	archiver := NewZipArchiver(zipFilePath)
+	if err := archiver.ArchiveDir(sourceDir, ArchiveDirOpts{}); err == nil {
+		t.Fatalf("expected an error for an unreadable file")
+	}
+
+	r, err := zip.OpenReader(zipFilePath)
+	if err != nil {
+		t.Fatalf("could not open zip file: %s", err)
+	}
+	defer r.Close()
+
+	for _, f := range r.File {
+		if f.Name == "b.txt" {
+			t.Fatalf("unexpected entry for the unreadable file")
 		}
 	}
 }
