@@ -18,6 +18,7 @@ import (
 type ZipArchiver struct {
 	filepath       string
 	outputFileMode string // Default value "" means unset
+	tempPath       string
 	filewriter     *os.File
 	writer         *zip.Writer
 }
@@ -28,11 +29,13 @@ func NewZipArchiver(filepath string) Archiver {
 	}
 }
 
-func (a *ZipArchiver) ArchiveContent(content []byte, infilename string) error {
+func (a *ZipArchiver) ArchiveContent(content []byte, infilename string) (err error) {
 	if err := a.open(); err != nil {
 		return err
 	}
-	defer a.close()
+	defer func() {
+		err = a.finish(err)
+	}()
 
 	f, err := a.writer.Create(filepath.ToSlash(infilename))
 	if err != nil {
@@ -43,7 +46,7 @@ func (a *ZipArchiver) ArchiveContent(content []byte, infilename string) error {
 	return err
 }
 
-func (a *ZipArchiver) ArchiveFile(infilename string) error {
+func (a *ZipArchiver) ArchiveFile(infilename string) (err error) {
 	fi, err := assertValidFile(infilename)
 	if err != nil {
 		return err
@@ -57,7 +60,9 @@ func (a *ZipArchiver) ArchiveFile(infilename string) error {
 	if err := a.open(); err != nil {
 		return err
 	}
-	defer a.close()
+	defer func() {
+		err = a.finish(err)
+	}()
 
 	fh, err := zip.FileInfoHeader(fi)
 	if err != nil {
@@ -103,8 +108,8 @@ func checkMatch(fileName string, excludes []string) (value bool, err error) {
 	return false, nil
 }
 
-func (a *ZipArchiver) ArchiveDir(indirname string, opts ArchiveDirOpts) error {
-	err := assertValidDir(indirname)
+func (a *ZipArchiver) ArchiveDir(indirname string, opts ArchiveDirOpts) (err error) {
+	err = assertValidDir(indirname)
 	if err != nil {
 		return err
 	}
@@ -130,7 +135,9 @@ func (a *ZipArchiver) ArchiveDir(indirname string, opts ArchiveDirOpts) error {
 	if err := a.open(); err != nil {
 		return err
 	}
-	defer a.close()
+	defer func() {
+		err = a.finish(err)
+	}()
 
 	return filepath.Walk(indirname, a.createWalkFunc("", indirname, opts, &isArchiveEmpty, false))
 }
@@ -223,11 +230,13 @@ func (a *ZipArchiver) createWalkFunc(basePath, indirname string, opts ArchiveDir
 	}
 }
 
-func (a *ZipArchiver) ArchiveMultiple(content map[string][]byte) error {
+func (a *ZipArchiver) ArchiveMultiple(content map[string][]byte) (err error) {
 	if err := a.open(); err != nil {
 		return err
 	}
-	defer a.close()
+	defer func() {
+		err = a.finish(err)
+	}()
 
 	// Ensure files are processed in the same order so hashes don't change
 	keys := make([]string, len(content))
@@ -256,10 +265,11 @@ func (a *ZipArchiver) SetOutputFileMode(outputFileMode string) {
 }
 
 func (a *ZipArchiver) open() error {
-	f, err := os.Create(a.filepath)
+	f, err := createTempOutputFile()
 	if err != nil {
 		return err
 	}
+	a.tempPath = f.Name()
 	a.filewriter = f
 	a.writer = zip.NewWriter(f)
 	return nil
@@ -274,4 +284,22 @@ func (a *ZipArchiver) close() {
 		a.filewriter.Close()
 		a.filewriter = nil
 	}
+}
+
+// finish closes the archive writers and, if the archive was written
+// successfully, moves the temporary output file to the configured output path.
+// On error the temporary file is removed and the output path is left untouched.
+func (a *ZipArchiver) finish(err error) error {
+	a.close()
+	if a.tempPath == "" {
+		return err
+	}
+	tempPath := a.tempPath
+	a.tempPath = ""
+	defer os.Remove(tempPath)
+
+	if err != nil {
+		return err
+	}
+	return moveTempOutputFile(tempPath, a.filepath)
 }
