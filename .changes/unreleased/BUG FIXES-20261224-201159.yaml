@@ -1,0 +1,5 @@
+kind: BUG FIXES
+body: archive_file: Prevent the archive from including an extra empty file when `output_path` is inside `source_dir`.
+time: 2026-12-24T20:11:59+05:30
+custom:
+    Issue: "173"

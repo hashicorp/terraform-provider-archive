@@ -26,6 +26,7 @@ type TarArchiver struct {
 	compression       TarCompressionType
 	filepath          string
 	outputFileMode    string // Default value "" means unset
+	tempPath          string
 	fileWriter        *os.File
 	tarWriter         *tar.Writer
 	compressionWriter io.WriteCloser
@@ -42,11 +43,13 @@ func NewTarArchiver(filepath string, compression TarCompressionType) Archiver {
 	}
 }
 
-func (a *TarArchiver) ArchiveContent(content []byte, infilename string) error {
+func (a *TarArchiver) ArchiveContent(content []byte, infilename string) (err error) {
 	if err := a.open(); err != nil {
 		return err
 	}
-	defer a.close()
+	defer func() {
+		err = a.finish(err)
+	}()
 
 	return a.addContent(content, &tar.Header{
 		Name:    infilename,
@@ -55,7 +58,7 @@ func (a *TarArchiver) ArchiveContent(content []byte, infilename string) error {
 	})
 }
 
-func (a *TarArchiver) ArchiveFile(infilename string) error {
+func (a *TarArchiver) ArchiveFile(infilename string) (err error) {
 	fi, err := assertValidFile(infilename)
 	if err != nil {
 		return err
@@ -64,7 +67,9 @@ func (a *TarArchiver) ArchiveFile(infilename string) error {
 	if err := a.open(); err != nil {
 		return err
 	}
-	defer a.close()
+	defer func() {
+		err = a.finish(err)
+	}()
 
 	header := &tar.Header{
 		Name:    filepath.ToSlash(fi.Name()),
@@ -80,8 +85,8 @@ func (a *TarArchiver) ArchiveFile(infilename string) error {
 	return err
 }
 
-func (a *TarArchiver) ArchiveDir(indirname string, opts ArchiveDirOpts) error {
-	err := assertValidDir(indirname)
+func (a *TarArchiver) ArchiveDir(indirname string, opts ArchiveDirOpts) (err error) {
+	err = assertValidDir(indirname)
 	if err != nil {
 		return err
 	}
@@ -107,7 +112,9 @@ func (a *TarArchiver) ArchiveDir(indirname string, opts ArchiveDirOpts) error {
 	if err := a.open(); err != nil {
 		return err
 	}
-	defer a.close()
+	defer func() {
+		err = a.finish(err)
+	}()
 
 	return filepath.Walk(indirname, a.createWalkFunc("", indirname, opts, &isArchiveEmpty, false))
 }
@@ -184,11 +191,13 @@ func (a *TarArchiver) createWalkFunc(basePath, indirname string, opts ArchiveDir
 	}
 }
 
-func (a *TarArchiver) ArchiveMultiple(content map[string][]byte) error {
+func (a *TarArchiver) ArchiveMultiple(content map[string][]byte) (err error) {
 	if err := a.open(); err != nil {
 		return err
 	}
-	defer a.close()
+	defer func() {
+		err = a.finish(err)
+	}()
 
 	// Ensure files are processed in the same order so hashes don't change
 	keys := make([]string, len(content))
@@ -220,10 +229,11 @@ func (a *TarArchiver) SetOutputFileMode(outputFileMode string) {
 func (a *TarArchiver) open() error {
 	var err error
 
-	a.fileWriter, err = os.Create(filepath.ToSlash(a.filepath))
+	a.fileWriter, err = createTempOutputFile()
 	if err != nil {
 		return err
 	}
+	a.tempPath = a.fileWriter.Name()
 
 	switch a.compression {
 	case TarCompressionGz:
@@ -313,4 +323,22 @@ func (a *TarArchiver) addContent(content []byte, header *tar.Header) error {
 	}
 
 	return nil
+}
+
+// finish closes the archive writers and, if the archive was written
+// successfully, moves the temporary output file to the configured output path.
+// On error the temporary file is removed and the output path is left untouched.
+func (a *TarArchiver) finish(err error) error {
+	a.close()
+	if a.tempPath == "" {
+		return err
+	}
+	tempPath := a.tempPath
+	a.tempPath = ""
+	defer os.Remove(tempPath)
+
+	if err != nil {
+		return err
+	}
+	return moveTempOutputFile(tempPath, a.filepath)
 }
